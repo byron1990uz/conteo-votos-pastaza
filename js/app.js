@@ -79,6 +79,10 @@ const S = {
 // con su propia selección de junta para no mover la del digitador.
 let modoRevision = false;
 const SD = () => (modoRevision ? S.rv : S.d);
+// Digitación cerrada: el DIGITADOR solo puede consultar (la base también lo bloquea, sql/07_bloquear_digitacion.sql).
+// Para reabrirla, ponga false aquí y elimine el trigger de la base.
+const DIGITACION_CERRADA = true;
+const lectura = () => modoRevision || (DIGITACION_CERRADA && esRol('DIGITADOR'));
 const esRol = (...r) => S.perfil && r.includes(S.perfil.rol);
 const dignidad = (id) => S.dignidades.find((d) => d.id === Number(id));
 const parroquiasDe = (canton, tipo) => S.parroquias.filter((p) => (!canton || p.canton_id === Number(canton)) && (!tipo || p.tipo === tipo));
@@ -158,7 +162,7 @@ async function cargarCatalogos() {
 
 function renderMarco() {
   const tabs = [['resultados', 'Resultados']];
-  if (esRol('ADMIN', 'DIGITADOR')) tabs.push(['digitacion', 'Digitación de actas']);
+  if (esRol('ADMIN', 'DIGITADOR')) tabs.push(['digitacion', DIGITACION_CERRADA && esRol('DIGITADOR') ? 'Consulta de actas' : 'Digitación de actas']);
   if (esRol('ADMIN', 'VISUALIZADOR')) tabs.push(['revision', 'Revisión de actas']);
   if (esRol('ADMIN')) tabs.push(['admin', 'Administración']);
   $('#app').innerHTML = `
@@ -565,7 +569,7 @@ async function excelRevision(boton) {
 // =====================================================================
 //  DIGITACIÓN (ADMIN y DIGITADOR)
 // =====================================================================
-const TITULO_FORM = () => (modoRevision ? '2. Acta digitada' : '2. Ingrese el acta');
+const TITULO_FORM = () => (lectura() ? '2. Acta digitada' : '2. Ingrese el acta');
 function vistaDigitacion(cont = $('#vista')) {
   cont.innerHTML = `
     <div class="digit">
@@ -653,19 +657,19 @@ async function abrirFormulario(j, d) {
     if (acta) votos = await q(sb.from('acta_voto').select('*').eq('acta_id', acta.id));
   } catch (e) { cont.innerHTML = `<div class="alerta mal">${esc(e.message)}</div>`; return; }
   const vmap = Object.fromEntries(votos.map((v) => [v.candidatura_id, v.votos]));
-  if (modoRevision && !acta) {
+  if (lectura() && !acta) {
     cont.innerHTML = `<h2>2. ${esc(d.nombre)} — ${esc(j.etiqueta)}</h2>
       <div class="alerta aviso">Esta acta aún no ha sido ingresada en el sistema.</div>`;
     return;
   }
-  const soloLectura = modoRevision || (acta && acta.estado === 'VALIDADA' && !esRol('ADMIN'));
+  const soloLectura = lectura() || (acta && acta.estado === 'VALIDADA' && !esRol('ADMIN'));
   const val = (v) => (v === undefined || v === null ? '' : v);
 
   cont.innerHTML = `
     <h2>2. ${esc(d.nombre)} — ${esc(j.etiqueta)}</h2>
     ${acta ? `<div class="alerta ${acta.estado === 'INCONSISTENTE' ? 'mal' : acta.estado === 'VALIDADA' ? 'ok' : 'info'}">
         Acta ${estadoBadge(acta.estado)} el ${new Date(acta.digitado_en).toLocaleString('es-EC')}.
-        ${modoRevision ? 'Consulta de solo lectura.' : soloLectura ? 'Solo un administrador puede modificarla.' : 'Si guarda de nuevo, se registrará como corrección.'}
+        ${lectura() ? 'Consulta de solo lectura.' : soloLectura ? 'Solo un administrador puede modificarla.' : 'Si guarda de nuevo, se registrará como corrección.'}
         ${acta.novedades?.length ? `<ul>${acta.novedades.map((n) => `<li>${esc(n)}</li>`).join('')}</ul>` : ''}</div>` : ''}
     <form class="form-acta" id="f-acta" autocomplete="off">
       <div class="linea-voto total"><div class="nom">Total de sufragantes (firmas del padrón)</div>
@@ -678,7 +682,7 @@ async function abrirFormulario(j, d) {
       <div class="cuadre" id="cuadre"></div>
       <label>Observación (opcional) <input type="text" name="observacion" maxlength="300" value="${esc(acta?.observacion || '')}"></label>
       <div id="f-msg"></div>
-      <div class="acciones" ${modoRevision ? 'hidden' : ''}>
+      <div class="acciones" ${lectura() ? 'hidden' : ''}>
         <button type="button" class="btn" id="b-limpiar">Limpiar</button>
         <button class="btn primario" id="b-guardar">Guardar acta</button>
       </div>
@@ -720,7 +724,7 @@ async function abrirFormulario(j, d) {
 
   form.onsubmit = async (e) => {
     e.preventDefault();
-    if (modoRevision) return; // la revisión nunca guarda
+    if (lectura()) return; // la revisión nunca guarda
     const { ok, x, total } = cuadre_estado();
     const msg = $('#f-msg');
     if (x.suf === null || x.bla === null || x.nul === null || x.votos.some((v) => v.votos === null)) {
