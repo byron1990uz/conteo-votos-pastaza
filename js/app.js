@@ -72,8 +72,13 @@ const S = {
   r: { dignidad: null, canton: '', parroquia: '', incons: false, ultimo: null },
   d: { canton: '', parroquia: '', recinto: '', junta: '', dignidad: null },
   a: { sub: 'actas', estado: 'INCONSISTENTE', dignidad: '', canton: '', candDignidad: null },
-  v: { dignidad: null, canton: '', parroquia: '', estado: '', datos: null },
+  v: { dignidad: null, canton: '', parroquia: '', recinto: '', junta: '', estado: '', datos: null, modo: 'junta' },
+  rv: { canton: '', parroquia: '', recinto: '', junta: '', dignidad: null },
 };
+// La pantalla de digitación se reutiliza en "Revisión de actas" en modo solo lectura,
+// con su propia selección de junta para no mover la del digitador.
+let modoRevision = false;
+const SD = () => (modoRevision ? S.rv : S.d);
 const esRol = (...r) => S.perfil && r.includes(S.perfil.rol);
 const dignidad = (id) => S.dignidades.find((d) => d.id === Number(id));
 const parroquiasDe = (canton, tipo) => S.parroquias.filter((p) => (!canton || p.canton_id === Number(canton)) && (!tipo || p.tipo === tipo));
@@ -170,6 +175,7 @@ function renderMarco() {
 
 function irA(vista) {
   S.vista = vista;
+  modoRevision = vista === 'revision';
   detenerRefresco();
   $$('nav.pestanas button').forEach((b) => b.classList.toggle('activa', b.dataset.vista === vista));
   if (vista === 'resultados') vistaResultados();
@@ -320,14 +326,28 @@ async function todasLasFilas(armar) {
 }
 
 function vistaRevision() {
-  if (!S.v.dignidad && S.dignidades.length) S.v.dignidad = S.dignidades[0].id;
   $('#vista').innerHTML = `
+    <section class="panel"><p class="ayuda" style="margin:0 0 .6rem">Consulta de solo lectura de las actas digitadas, para compararlas con el sistema del CNE. Aquí no se puede modificar nada.</p>
+      <div class="subnav" style="margin-bottom:0"><button data-modo="junta">Por junta</button><button data-modo="tabla">Tabla general y Excel</button></div></section>
+    <div id="rev-cont"></div>`;
+  $$('[data-modo]').forEach((b) => {
+    b.classList.toggle('activa', b.dataset.modo === S.v.modo);
+    b.onclick = () => { S.v.modo = b.dataset.modo; vistaRevision(); };
+  });
+  if (S.v.modo === 'junta') vistaDigitacion($('#rev-cont'));
+  else vistaRevisionTabla();
+}
+
+function vistaRevisionTabla() {
+  if (!S.v.dignidad && S.dignidades.length) S.v.dignidad = S.dignidades[0].id;
+  $('#rev-cont').innerHTML = `
     <section class="panel">
-      <p class="ayuda">Consulta de solo lectura de lo digitado en cada acta, junta por junta, para compararlo con el sistema del CNE.</p>
       <div class="chips" id="v-dign"></div>
       <div class="fila">
         <label>Cantón <select id="v-canton"></select></label>
         <label>Parroquia <select id="v-parroquia"></select></label>
+        <label>Recinto <select id="v-recinto"></select></label>
+        <label>Junta <select id="v-junta"></select></label>
         <label>Estado <select id="v-estado">${opciones([{ v: 'SIN', t: 'Sin ingresar' }, { v: 'INGRESADA', t: 'Ingresadas' },
           { v: 'VALIDADA', t: 'Validadas' }, { v: 'INCONSISTENTE', t: 'Inconsistentes' }], S.v.estado, 'Todas')}</select></label>
         <span class="sello" id="v-sello"></span>
@@ -335,6 +355,7 @@ function vistaRevision() {
         <button class="btn" id="v-xls">⬇ Descargar Excel</button>
       </div>
     </section>
+    <section class="panel" id="v-acta" hidden></section>
     <section class="panel"><h2 id="v-titulo">Actas</h2><div id="v-resumen" class="ayuda"></div><div id="v-tabla" class="tabla-cont"></div></section>`;
   $('#v-estado').onchange = (e) => { S.v.estado = e.target.value; pintarRevision(); };
   $('#v-act').onclick = () => cargarRevision();
@@ -359,8 +380,18 @@ function pintarFiltrosRevision() {
   $('#v-parroquia').innerHTML = opciones(parroquiasDe(S.v.canton, tipoParroquiaPara(d.ambito)).map((p) => ({ v: p.id, t: `${p.nombre}${p.tipo === 'URBANA' ? ' (urbana)' : ''}` })),
     S.v.parroquia, d.ambito === 'PARROQUIAL_RURAL' ? '— Seleccione —' : 'Todas');
   $('#v-parroquia').disabled = !S.v.canton;
-  $('#v-canton').onchange = (e) => { S.v.canton = e.target.value; S.v.parroquia = ''; pintarFiltrosRevision(); cargarRevision(); };
-  $('#v-parroquia').onchange = (e) => { S.v.parroquia = e.target.value; cargarRevision(); };
+  const js = S.juntas.filter((j) => String(j.parroquia_id) === String(S.v.parroquia));
+  const recintos = [...new Map(js.map((j) => [j.recinto_id, { v: j.recinto_id, t: `${j.recinto}${j.zona_codigo ? ' (' + j.zona + ')' : ''}` }])).values()]
+    .sort((a, b) => a.t.localeCompare(b.t));
+  $('#v-recinto').innerHTML = opciones(recintos, S.v.recinto, 'Todos');
+  $('#v-recinto').disabled = !S.v.parroquia;
+  const juntas = js.filter((j) => String(j.recinto_id) === String(S.v.recinto)).sort((a, b) => a.numero - b.numero || a.sexo.localeCompare(b.sexo));
+  $('#v-junta').innerHTML = opciones(juntas.map((j) => ({ v: j.junta_id, t: j.etiqueta })), S.v.junta, 'Todas');
+  $('#v-junta').disabled = !S.v.recinto;
+  $('#v-canton').onchange = (e) => { Object.assign(S.v, { canton: e.target.value, parroquia: '', recinto: '', junta: '' }); pintarFiltrosRevision(); cargarRevision(); };
+  $('#v-parroquia').onchange = (e) => { Object.assign(S.v, { parroquia: e.target.value, recinto: '', junta: '' }); pintarFiltrosRevision(); cargarRevision(); };
+  $('#v-recinto').onchange = (e) => { Object.assign(S.v, { recinto: e.target.value, junta: '' }); pintarFiltrosRevision(); pintarRevision(); };
+  $('#v-junta').onchange = (e) => { S.v.junta = e.target.value; pintarRevision(); };
 }
 
 async function cargarRevision() {
@@ -418,13 +449,52 @@ async function cargarRevision() {
 }
 
 function filasRevisionFiltradas() {
-  const { filas } = S.v.datos;
-  if (!S.v.estado) return filas;
-  return filas.filter((f) => (S.v.estado === 'SIN' ? !f.a : f.a?.estado === S.v.estado));
+  return S.v.datos.filas.filter((f) => (!S.v.recinto || String(f.j.recinto_id) === String(S.v.recinto))
+    && (!S.v.junta || String(f.j.junta_id) === String(S.v.junta))
+    && (!S.v.estado || (S.v.estado === 'SIN' ? !f.a : f.a?.estado === S.v.estado)));
+}
+
+// Detalle de una sola acta, tal como fue digitada (solo lectura)
+function pintarActaRevision() {
+  const caja = $('#v-acta');
+  const f = S.v.junta && S.v.datos?.filas.find((x) => String(x.j.junta_id) === String(S.v.junta));
+  if (!S.v.junta) { caja.hidden = true; caja.innerHTML = ''; return; }
+  caja.hidden = false;
+  const { d, cands } = S.v.datos;
+  if (!f) { caja.innerHTML = `<h2>Acta</h2><div class="vacio">Esta junta no vota la dignidad ${esc(d.nombre)}.</div>`; return; }
+  const { j, a } = f;
+  const ficha = `<div class="ficha">
+      <div><b>${esc(d.nombre)}</b></div>
+      <div>Cantón: <b>${esc(j.canton)}</b> · Parroquia: <b>${esc(j.parroquia)}</b> · Sector: <b>${esc(sectorDe(j))}</b></div>
+      <div>Recinto: <b>${esc(j.recinto)}</b></div>
+      <div>${esc(j.etiqueta)} · Electores: <b>${fmt(j.electores)}</b></div></div>`;
+  if (!a) {
+    caja.innerHTML = `<h2>Acta · ${esc(j.etiqueta)}</h2>${ficha}<div class="alerta aviso" style="margin-top:.8rem">Esta acta aún no ha sido ingresada en el sistema.</div>`;
+    return;
+  }
+  const org = (id) => S.organizaciones.find((o) => o.id === id);
+  const total = a.total_validos + a.blancos + a.nulos;
+  caja.innerHTML = `<h2>Acta · ${esc(j.etiqueta)} ${estadoBadge(a.estado)}</h2>${ficha}
+    <div class="tabla-cont" style="margin-top:.8rem"><table>
+      <thead><tr><th>Lista</th><th>Candidatura</th><th class="num">Votos</th><th class="num">%</th></tr></thead><tbody>
+      ${cands.map((c) => { const o = org(c.organizacion_id); const v = f.votos.get(c.id) || 0; return `<tr>
+        <td style="white-space:nowrap">${o ? `<span class="lista" style="background:${esc(o.color)}">${esc(o.lista || '–')}</span> ${esc(o.sigla || '')}` : '–'}</td>
+        <td>${esc(c.nombre)}</td><td class="num"><b>${fmt(v)}</b></td><td class="num">${pct(v, a.total_validos)}</td></tr>`; }).join('')}
+      <tr style="font-weight:600"><td colspan="2">Votos válidos</td><td class="num">${fmt(a.total_validos)}</td><td></td></tr>
+      <tr><td colspan="2">Votos blancos</td><td class="num">${fmt(a.blancos)}</td><td></td></tr>
+      <tr><td colspan="2">Votos nulos</td><td class="num">${fmt(a.nulos)}</td><td></td></tr>
+      <tr style="font-weight:600"><td colspan="2">Total (válidos + blancos + nulos)</td><td class="num">${fmt(total)}</td><td></td></tr>
+      <tr style="font-weight:600"><td colspan="2">Sufragantes</td><td class="num">${fmt(a.sufragantes)}</td><td></td></tr>
+    </tbody></table></div>
+    ${total !== a.sufragantes ? `<div class="alerta mal" style="margin-top:.6rem">Descuadre: el total contado difiere de los sufragantes en ${fmt(Math.abs(total - a.sufragantes))}.</div>` : ''}
+    ${(a.novedades || []).length ? `<div class="alerta aviso" style="margin-top:.6rem">Novedades:<ul>${a.novedades.map((n) => `<li>${esc(n)}</li>`).join('')}</ul></div>` : ''}
+    ${a.observacion ? `<p class="ayuda" style="margin-top:.6rem">Observación: ${esc(a.observacion)}</p>` : ''}
+    <p class="ayuda" style="margin-top:.6rem">Digitada el ${new Date(a.digitado_en).toLocaleString('es-EC')}.</p>`;
 }
 
 function pintarRevision() {
   if (!S.v.datos) return;
+  pintarActaRevision();
   const { cands, filas } = S.v.datos;
   const cuenta = (e) => filas.filter((f) => f.a?.estado === e).length;
   const sin = filas.filter((f) => !f.a).length;
@@ -495,8 +565,9 @@ async function excelRevision(boton) {
 // =====================================================================
 //  DIGITACIÓN (ADMIN y DIGITADOR)
 // =====================================================================
-function vistaDigitacion() {
-  $('#vista').innerHTML = `
+const TITULO_FORM = () => (modoRevision ? '2. Acta digitada' : '2. Ingrese el acta');
+function vistaDigitacion(cont = $('#vista')) {
+  cont.innerHTML = `
     <div class="digit">
       <section class="panel">
         <h2>1. Seleccione la junta</h2>
@@ -509,13 +580,13 @@ function vistaDigitacion() {
         <div id="d-ficha"></div>
         <div id="d-dign"></div>
       </section>
-      <section class="panel" id="d-form"><h2>2. Ingrese el acta</h2><div class="vacio">Seleccione una junta y luego la dignidad.</div></section>
+      <section class="panel" id="d-form"><h2>${TITULO_FORM()}</h2><div class="vacio">Seleccione una junta y luego la dignidad.</div></section>
     </div>`;
   pintarSelectoresJunta();
 }
 
 function pintarSelectoresJunta() {
-  const d = S.d;
+  const d = SD();
   const bloqueado = S.perfil.rol === 'DIGITADOR' && S.perfil.canton_id;
   $('#d-canton').innerHTML = opciones(S.cantones.filter((c) => !bloqueado || c.id === S.perfil.canton_id).map((c) => ({ v: c.id, t: c.nombre })), d.canton, '— Cantón —');
   $('#d-parroquia').innerHTML = opciones(parroquiasDe(d.canton).map((p) => ({ v: p.id, t: p.nombre })), d.parroquia, '— Parroquia —');
@@ -536,12 +607,12 @@ function pintarSelectoresJunta() {
   if (d.junta) cargarDignidadesJunta();
   else {
     $('#d-ficha').innerHTML = ''; $('#d-dign').innerHTML = '';
-    $('#d-form').innerHTML = '<h2>2. Ingrese el acta</h2><div class="vacio">Seleccione una junta y luego la dignidad.</div>';
+    $('#d-form').innerHTML = `<h2>${TITULO_FORM()}</h2><div class="vacio">Seleccione una junta y luego la dignidad.</div>`;
   }
 }
 
 async function cargarDignidadesJunta(abrirSiguiente = false) {
-  const j = S.juntas.find((x) => x.junta_id === Number(S.d.junta));
+  const j = S.juntas.find((x) => x.junta_id === Number(SD().junta));
   if (!j) return;
   $('#d-ficha').innerHTML = `<div class="ficha">
       <span><b>${esc(j.etiqueta)}</b> · ${esc(j.recinto)}</span>
@@ -559,14 +630,14 @@ async function cargarDignidadesJunta(abrirSiguiente = false) {
     }
     if (abrirSiguiente) {
       const sig = dign.find((x) => !estado[x.dignidad_id]);
-      if (sig) S.d.dignidad = sig.dignidad_id;
+      if (sig) SD().dignidad = sig.dignidad_id;
     }
     const hechas = dign.filter((x) => estado[x.dignidad_id]).length;
     $('#d-dign').innerHTML = `<div class="lista-dign"><small>${hechas} de ${dign.length} actas ingresadas en esta junta</small>
-      ${dign.map((x) => `<button data-id="${x.dignidad_id}" class="${x.dignidad_id === S.d.dignidad ? 'activa' : ''}">
+      ${dign.map((x) => `<button data-id="${x.dignidad_id}" class="${x.dignidad_id === SD().dignidad ? 'activa' : ''}">
         <span>${esc(x.dignidad)}</span>${estadoBadge(estado[x.dignidad_id] || 'PENDIENTE')}</button>`).join('')}</div>`;
-    $$('#d-dign button').forEach((b) => (b.onclick = () => { S.d.dignidad = Number(b.dataset.id); cargarDignidadesJunta(); }));
-    if (S.d.dignidad) abrirFormulario(j, dignidad(S.d.dignidad));
+    $$('#d-dign button').forEach((b) => (b.onclick = () => { SD().dignidad = Number(b.dataset.id); cargarDignidadesJunta(); }));
+    if (SD().dignidad) abrirFormulario(j, dignidad(SD().dignidad));
   } catch (e) { toast(e.message, 'mal'); }
 }
 
@@ -582,14 +653,19 @@ async function abrirFormulario(j, d) {
     if (acta) votos = await q(sb.from('acta_voto').select('*').eq('acta_id', acta.id));
   } catch (e) { cont.innerHTML = `<div class="alerta mal">${esc(e.message)}</div>`; return; }
   const vmap = Object.fromEntries(votos.map((v) => [v.candidatura_id, v.votos]));
-  const soloLectura = acta && acta.estado === 'VALIDADA' && !esRol('ADMIN');
+  if (modoRevision && !acta) {
+    cont.innerHTML = `<h2>2. ${esc(d.nombre)} — ${esc(j.etiqueta)}</h2>
+      <div class="alerta aviso">Esta acta aún no ha sido ingresada en el sistema.</div>`;
+    return;
+  }
+  const soloLectura = modoRevision || (acta && acta.estado === 'VALIDADA' && !esRol('ADMIN'));
   const val = (v) => (v === undefined || v === null ? '' : v);
 
   cont.innerHTML = `
     <h2>2. ${esc(d.nombre)} — ${esc(j.etiqueta)}</h2>
     ${acta ? `<div class="alerta ${acta.estado === 'INCONSISTENTE' ? 'mal' : acta.estado === 'VALIDADA' ? 'ok' : 'info'}">
         Acta ${estadoBadge(acta.estado)} el ${new Date(acta.digitado_en).toLocaleString('es-EC')}.
-        ${soloLectura ? 'Solo un administrador puede modificarla.' : 'Si guarda de nuevo, se registrará como corrección.'}
+        ${modoRevision ? 'Consulta de solo lectura.' : soloLectura ? 'Solo un administrador puede modificarla.' : 'Si guarda de nuevo, se registrará como corrección.'}
         ${acta.novedades?.length ? `<ul>${acta.novedades.map((n) => `<li>${esc(n)}</li>`).join('')}</ul>` : ''}</div>` : ''}
     <form class="form-acta" id="f-acta" autocomplete="off">
       <div class="linea-voto total"><div class="nom">Total de sufragantes (firmas del padrón)</div>
@@ -602,7 +678,7 @@ async function abrirFormulario(j, d) {
       <div class="cuadre" id="cuadre"></div>
       <label>Observación (opcional) <input type="text" name="observacion" maxlength="300" value="${esc(acta?.observacion || '')}"></label>
       <div id="f-msg"></div>
-      <div class="acciones">
+      <div class="acciones" ${modoRevision ? 'hidden' : ''}>
         <button type="button" class="btn" id="b-limpiar">Limpiar</button>
         <button class="btn primario" id="b-guardar">Guardar acta</button>
       </div>
@@ -644,6 +720,7 @@ async function abrirFormulario(j, d) {
 
   form.onsubmit = async (e) => {
     e.preventDefault();
+    if (modoRevision) return; // la revisión nunca guarda
     const { ok, x, total } = cuadre_estado();
     const msg = $('#f-msg');
     if (x.suf === null || x.bla === null || x.nul === null || x.votos.some((v) => v.votos === null)) {
