@@ -72,6 +72,7 @@ const S = {
   r: { dignidad: null, canton: '', parroquia: '', incons: false, ultimo: null },
   d: { canton: '', parroquia: '', recinto: '', junta: '', dignidad: null },
   a: { sub: 'actas', estado: 'INCONSISTENTE', dignidad: '', canton: '', candDignidad: null },
+  v: { dignidad: null, canton: '', parroquia: '', estado: '', datos: null },
 };
 const esRol = (...r) => S.perfil && r.includes(S.perfil.rol);
 const dignidad = (id) => S.dignidades.find((d) => d.id === Number(id));
@@ -153,6 +154,7 @@ async function cargarCatalogos() {
 function renderMarco() {
   const tabs = [['resultados', 'Resultados']];
   if (esRol('ADMIN', 'DIGITADOR')) tabs.push(['digitacion', 'Digitación de actas']);
+  if (esRol('ADMIN', 'VISUALIZADOR')) tabs.push(['revision', 'Revisión de actas']);
   if (esRol('ADMIN')) tabs.push(['admin', 'Administración']);
   $('#app').innerHTML = `
     <header class="barra-sup">
@@ -172,6 +174,7 @@ function irA(vista) {
   $$('nav.pestanas button').forEach((b) => b.classList.toggle('activa', b.dataset.vista === vista));
   if (vista === 'resultados') vistaResultados();
   else if (vista === 'digitacion') vistaDigitacion();
+  else if (vista === 'revision') vistaRevision();
   else if (vista === 'admin') vistaAdmin();
 }
 function detenerRefresco() { if (S.timer) { clearInterval(S.timer); S.timer = null; } }
@@ -297,6 +300,196 @@ function descargarCSV() {
   a.download = `resultados_${d.codigo}_${new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-')}.csv`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+// =====================================================================
+//  REVISIÓN DE ACTAS (ADMIN y VISUALIZADOR) — solo lectura
+//  Muestra junta por junta lo digitado en cada acta, para compararlo con
+//  el sistema del CNE. No tiene ningún botón de escritura; además la base
+//  rechaza cualquier cambio de un VISUALIZADOR (RLS y RPC guardar_acta).
+// =====================================================================
+const sectorDe = (j) => (j.zona_codigo && j.zona) || j.parroquia;
+// PostgREST devuelve como máximo 1000 filas por consulta: se pide por páginas
+async function todasLasFilas(armar) {
+  const out = [];
+  for (let i = 0; ; i += 1000) {
+    const parte = await q(armar().range(i, i + 999));
+    out.push(...parte);
+    if (parte.length < 1000) return out;
+  }
+}
+
+function vistaRevision() {
+  if (!S.v.dignidad && S.dignidades.length) S.v.dignidad = S.dignidades[0].id;
+  $('#vista').innerHTML = `
+    <section class="panel">
+      <p class="ayuda">Consulta de solo lectura de lo digitado en cada acta, junta por junta, para compararlo con el sistema del CNE.</p>
+      <div class="chips" id="v-dign"></div>
+      <div class="fila">
+        <label>Cantón <select id="v-canton"></select></label>
+        <label>Parroquia <select id="v-parroquia"></select></label>
+        <label>Estado <select id="v-estado">${opciones([{ v: 'SIN', t: 'Sin ingresar' }, { v: 'INGRESADA', t: 'Ingresadas' },
+          { v: 'VALIDADA', t: 'Validadas' }, { v: 'INCONSISTENTE', t: 'Inconsistentes' }], S.v.estado, 'Todas')}</select></label>
+        <span class="sello" id="v-sello"></span>
+        <button class="btn" id="v-act">Actualizar</button>
+        <button class="btn" id="v-xls">⬇ Descargar Excel</button>
+      </div>
+    </section>
+    <section class="panel"><h2 id="v-titulo">Actas</h2><div id="v-resumen" class="ayuda"></div><div id="v-tabla" class="tabla-cont"></div></section>`;
+  $('#v-estado').onchange = (e) => { S.v.estado = e.target.value; pintarRevision(); };
+  $('#v-act').onclick = () => cargarRevision();
+  $('#v-xls').onclick = (e) => excelRevision(e.target);
+  pintarFiltrosRevision();
+  cargarRevision();
+}
+
+function pintarFiltrosRevision() {
+  $('#v-dign').innerHTML = S.dignidades.map((d) =>
+    `<button class="chip ${d.id === S.v.dignidad ? 'activa' : ''}" data-id="${d.id}">${esc(d.nombre)}</button>`).join('');
+  $$('#v-dign .chip').forEach((b) => (b.onclick = () => {
+    S.v.dignidad = Number(b.dataset.id);
+    const tipo = tipoParroquiaPara(dignidad(S.v.dignidad).ambito);
+    if (S.v.parroquia && tipo && S.parroquias.find((p) => p.id === Number(S.v.parroquia))?.tipo !== tipo) S.v.parroquia = '';
+    pintarFiltrosRevision(); cargarRevision();
+  }));
+  const d = dignidad(S.v.dignidad) || {};
+  const cantonObligatorio = d.ambito && !['NACIONAL', 'PROVINCIAL'].includes(d.ambito);
+  $('#v-canton').innerHTML = opciones(S.cantones.map((c) => ({ v: c.id, t: c.nombre })), S.v.canton,
+    cantonObligatorio ? '— Seleccione —' : 'Toda la provincia');
+  $('#v-parroquia').innerHTML = opciones(parroquiasDe(S.v.canton, tipoParroquiaPara(d.ambito)).map((p) => ({ v: p.id, t: `${p.nombre}${p.tipo === 'URBANA' ? ' (urbana)' : ''}` })),
+    S.v.parroquia, d.ambito === 'PARROQUIAL_RURAL' ? '— Seleccione —' : 'Todas');
+  $('#v-parroquia').disabled = !S.v.canton;
+  $('#v-canton').onchange = (e) => { S.v.canton = e.target.value; S.v.parroquia = ''; pintarFiltrosRevision(); cargarRevision(); };
+  $('#v-parroquia').onchange = (e) => { S.v.parroquia = e.target.value; cargarRevision(); };
+}
+
+async function cargarRevision() {
+  const d = dignidad(S.v.dignidad);
+  S.v.datos = null;
+  if (!d) { $('#v-tabla').innerHTML = '<div class="vacio">No hay dignidades configuradas.</div>'; return; }
+  const canton = S.v.canton ? Number(S.v.canton) : null;
+  const parroquia = S.v.parroquia ? Number(S.v.parroquia) : null;
+  $('#v-titulo').textContent = d.nombre + (canton ? ' · ' + S.cantones.find((c) => c.id === canton)?.nombre : ' · Provincia de Pastaza')
+    + (parroquia ? ' · ' + S.parroquias.find((p) => p.id === parroquia)?.nombre : '');
+  // Las candidaturas cambian según la circunscripción: se exige cantón o parroquia como en Resultados
+  const falta = (!['NACIONAL', 'PROVINCIAL'].includes(d.ambito) && !canton) ? 'cantón'
+    : (d.ambito === 'PARROQUIAL_RURAL' && !parroquia) ? 'parroquia rural' : null;
+  if (falta) {
+    $('#v-resumen').textContent = '';
+    $('#v-tabla').innerHTML = `<div class="vacio">Seleccione un ${falta} para ver las actas de esta dignidad.</div>`;
+    return;
+  }
+  $('#v-tabla').innerHTML = '<div class="vacio">Cargando…</div>';
+  try {
+    let cq = sb.from('candidatura').select('*').eq('dignidad_id', d.id).eq('activa', true);
+    if (['CANTONAL', 'CANTONAL_URBANA', 'CANTONAL_RURAL'].includes(d.ambito)) cq = cq.eq('canton_id', canton);
+    if (d.ambito === 'PARROQUIAL_RURAL') cq = cq.eq('parroquia_id', parroquia);
+    const [jd, cands, actas] = await Promise.all([
+      todasLasFilas(() => {
+        let x = sb.from('v_junta_dignidad').select('junta_id').eq('dignidad_id', d.id).order('junta_id');
+        if (canton) x = x.eq('canton_id', canton);
+        if (parroquia) x = x.eq('parroquia_id', parroquia);
+        return x;
+      }),
+      q(cq.order('orden').order('id')),
+      todasLasFilas(() => sb.from('acta').select('id,junta_id,sufragantes,blancos,nulos,total_validos,estado,novedades,observacion,digitado_en')
+        .eq('dignidad_id', d.id).order('id')),
+    ]);
+    const votos = cands.length ? await todasLasFilas(() => sb.from('acta_voto').select('acta_id,candidatura_id,votos')
+      .in('candidatura_id', cands.map((c) => c.id)).order('acta_id').order('candidatura_id')) : [];
+    const actaDe = new Map(actas.map((a) => [a.junta_id, a]));
+    const votosDe = new Map();
+    for (const v of votos) {
+      if (!votosDe.has(v.acta_id)) votosDe.set(v.acta_id, new Map());
+      votosDe.get(v.acta_id).set(v.candidatura_id, v.votos);
+    }
+    const juntaPorId = new Map(S.juntas.map((j) => [j.junta_id, j]));
+    const filas = jd.map((x) => juntaPorId.get(x.junta_id)).filter(Boolean).map((j) => {
+      const a = actaDe.get(j.junta_id) || null;
+      return { j, a, votos: a ? votosDe.get(a.id) || new Map() : null };
+    });
+    filas.sort((x, y) => x.j.canton.localeCompare(y.j.canton) || x.j.parroquia.localeCompare(y.j.parroquia)
+      || sectorDe(x.j).localeCompare(sectorDe(y.j)) || x.j.recinto.localeCompare(y.j.recinto)
+      || x.j.numero - y.j.numero || x.j.sexo.localeCompare(y.j.sexo));
+    S.v.datos = { d, cands, filas };
+    pintarRevision();
+    $('#v-sello').textContent = 'Actualizado ' + hora();
+  } catch (e) { $('#v-tabla').innerHTML = `<div class="alerta mal">${esc(e.message)}</div>`; }
+}
+
+function filasRevisionFiltradas() {
+  const { filas } = S.v.datos;
+  if (!S.v.estado) return filas;
+  return filas.filter((f) => (S.v.estado === 'SIN' ? !f.a : f.a?.estado === S.v.estado));
+}
+
+function pintarRevision() {
+  if (!S.v.datos) return;
+  const { cands, filas } = S.v.datos;
+  const cuenta = (e) => filas.filter((f) => f.a?.estado === e).length;
+  const sin = filas.filter((f) => !f.a).length;
+  $('#v-resumen').innerHTML = `${fmt(filas.length)} juntas · ${fmt(filas.length - sin)} ingresadas (${fmt(cuenta('VALIDADA'))} validadas, ${fmt(cuenta('INCONSISTENTE'))} inconsistentes) · <b>${fmt(sin)} sin ingresar</b>`;
+  const vis = filasRevisionFiltradas();
+  if (!vis.length) { $('#v-tabla').innerHTML = '<div class="vacio">No hay juntas con este filtro.</div>'; return; }
+  const org = (id) => S.organizaciones.find((o) => o.id === id);
+  const tot = { suf: 0, val: 0, bla: 0, nul: 0, c: new Map() };
+  for (const f of vis) if (f.a) {
+    tot.suf += f.a.sufragantes; tot.val += f.a.total_validos; tot.bla += f.a.blancos; tot.nul += f.a.nulos;
+    for (const c of cands) tot.c.set(c.id, (tot.c.get(c.id) || 0) + (f.votos.get(c.id) || 0));
+  }
+  const celda = (f, v) => `<td class="num">${f.a ? fmt(v) : ''}</td>`;
+  $('#v-tabla').innerHTML = `
+    <small>${fmt(vis.length)} juntas en la tabla. Los totales de la última fila suman solo las actas ingresadas que se muestran.</small>
+    <table><thead><tr><th>Cantón</th><th>Parroquia</th><th>Sector</th><th>Recinto</th><th>Junta</th><th class="num">Electores</th><th>Estado</th>
+      <th class="num">Sufrag.</th>
+      ${cands.map((c) => { const o = org(c.organizacion_id); return `<th class="num" title="${esc(c.nombre)}${o ? ' — ' + esc(o.nombre) : ''}">${o ? `<span class="lista" style="background:${esc(o.color)}">${esc(o.lista || '–')}</span><br>${esc(o.sigla || '')}` : esc(c.nombre)}</th>`; }).join('')}
+      <th class="num">Válidos</th><th class="num">Blancos</th><th class="num">Nulos</th><th>Novedades</th></tr></thead><tbody>
+    ${vis.map((f) => `<tr>
+      <td>${esc(f.j.canton)}</td><td>${esc(f.j.parroquia)}</td><td>${esc(sectorDe(f.j))}</td><td><small>${esc(f.j.recinto)}</small></td>
+      <td style="white-space:nowrap"><b>${esc(f.j.numero)} ${esc(f.j.sexo)}</b></td><td class="num">${fmt(f.j.electores)}</td>
+      <td>${estadoBadge(f.a ? f.a.estado : 'PENDIENTE').replace('Pendiente', 'Sin ingresar')}</td>
+      ${celda(f, f.a?.sufragantes)}
+      ${cands.map((c) => celda(f, f.votos?.get(c.id))).join('')}
+      ${celda(f, f.a?.total_validos)}${celda(f, f.a?.blancos)}${celda(f, f.a?.nulos)}
+      <td><small>${f.a ? esc([...(f.a.novedades || []), f.a.observacion ? 'Obs.: ' + f.a.observacion : ''].filter(Boolean).join(' · ')) : ''}</small></td></tr>`).join('')}
+    <tr style="font-weight:600"><td colspan="7">TOTAL</td><td class="num">${fmt(tot.suf)}</td>
+      ${cands.map((c) => `<td class="num">${fmt(tot.c.get(c.id))}</td>`).join('')}
+      <td class="num">${fmt(tot.val)}</td><td class="num">${fmt(tot.bla)}</td><td class="num">${fmt(tot.nul)}</td><td></td></tr>
+    </tbody></table>`;
+}
+
+async function excelRevision(boton) {
+  if (!S.v.datos) return toast('No hay datos para descargar. Seleccione la dignidad y el cantón.');
+  const { d, cands } = S.v.datos;
+  const vis = filasRevisionFiltradas();
+  const txt = boton.textContent;
+  boton.disabled = true; boton.textContent = 'Generando…';
+  try {
+    const XLSX = await libXLSX();
+    const org = (id) => S.organizaciones.find((o) => o.id === id);
+    const nomCand = (c) => { const o = org(c.organizacion_id); return o ? `${o.lista || ''} ${o.sigla || o.nombre} — ${c.nombre}`.trim() : c.nombre; };
+    const filas = [['Cantón', 'Parroquia', 'Sector', 'Recinto', 'Junta', 'Sexo', 'Electores', 'Estado', 'Sufragantes',
+      ...cands.map(nomCand), 'Votos válidos', 'Blancos', 'Nulos', 'Novedades', 'Observación', 'Fecha digitación']];
+    for (const f of vis) {
+      const a = f.a;
+      filas.push([f.j.canton, f.j.parroquia, sectorDe(f.j), f.j.recinto, f.j.numero, f.j.sexo, f.j.electores,
+        a ? ESTADO_TXT[a.estado] : 'Sin ingresar', a ? a.sufragantes : '',
+        ...cands.map((c) => (a ? f.votos.get(c.id) || 0 : '')),
+        a ? a.total_validos : '', a ? a.blancos : '', a ? a.nulos : '',
+        a ? (a.novedades || []).join('; ') : '', a?.observacion || '', a ? new Date(a.digitado_en).toLocaleString('es-EC') : '']);
+    }
+    const ws = XLSX.utils.aoa_to_sheet(filas);
+    ws['!cols'] = [14, 18, 18, 40, 6, 5, 9, 13, 11, ...cands.map(() => 16), 12, 9, 9, 30, 30, 18].map((w) => ({ wch: w }));
+    ws['!autofilter'] = { ref: XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: filas.length - 1, c: filas[0].length - 1 } }) };
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Actas');
+    const lugar = S.v.parroquia ? S.parroquias.find((p) => p.id === Number(S.v.parroquia))?.nombre
+      : S.v.canton ? S.cantones.find((c) => c.id === Number(S.v.canton))?.nombre : 'PROVINCIA';
+    const fecha = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
+    XLSX.writeFile(wb, `actas_${d.codigo}_${String(lugar).replace(/\s+/g, '_')}_${fecha}.xlsx`);
+    toast('Reporte descargado.', 'ok');
+  } catch (e) { toast('No se pudo generar el reporte: ' + e.message, 'mal'); }
+  finally { boton.disabled = false; boton.textContent = txt; }
 }
 
 // =====================================================================
